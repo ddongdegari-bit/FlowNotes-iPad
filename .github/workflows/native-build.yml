@@ -10,10 +10,11 @@ on:
         options:
           - ipa-only
           - full
+          - cloudkit-compile
 permissions:
   contents: read
 concurrency:
-  group: flownotes-ipad-build
+  group: ${{ inputs.mode == 'cloudkit-compile' && 'flownotes-ipad-cloudkit-qa' || 'flownotes-ipad-build' }}
   cancel-in-progress: true
 jobs:
   build:
@@ -51,6 +52,7 @@ jobs:
           PY
       - name: Build unsigned device IPA
         id: device_build
+        if: inputs.mode != 'cloudkit-compile'
         run: |
           script=native/ci/build-sideload.sh
           case "$FLOWNOTES_BUILD_MODE" in
@@ -68,6 +70,17 @@ jobs:
           fi
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
           bash "$script" "${build_args[@]}"
+      - name: Compile the two-iPad CloudKit QA target
+        if: inputs.mode == 'cloudkit-compile'
+        run: |
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          cp .github/qa/project-cloudkit-qa.yml native/project-cloudkit-qa.yml
+          cd native
+          xcodebuild -version
+          xcodegen generate --spec project-cloudkit-qa.yml
+          xcodebuild -quiet -project FlowNotesCloudQA.xcodeproj -scheme FlowNotes \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath DerivedDataQA \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
       - name: Upload compile-only IPA before XCTest
         uses: actions/upload-artifact@v4
         if: steps.device_build.outputs.split == 'true'

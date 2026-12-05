@@ -1,0 +1,22 @@
+include:
+  - project.yml
+name: FlowNotesCloudQA
+targets:
+  FlowNotes:
+    info:
+      path: FlowNotes-CloudKit-QA-Info.plist
+      properties:
+        FlowNotesCloudKitContainer: iCloud.app.flowpdf.flownotes.native.liveqa
+    entitlements:
+      path: FlowNotes-CloudKit-QA.entitlements
+      properties:
+        com.apple.developer.icloud-container-identifiers: [iCloud.app.flowpdf.flownotes.native.liveqa]
+        com.apple.developer.icloud-container-environment: Development
+        com.apple.developer.icloud-services: [CloudKit]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.flowpdf.flownotes.native.liveqa
+        INFOPLIST_KEY_CFBundleDisplayName: FlowNotes QA
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: Apple Development
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) FLOWNOTES_CLOUDKIT FLOWNOTES_CLOUDKIT_LIVE FLOWNOTES_CLOUDKIT_LIVE_DIAGNOSTICS
