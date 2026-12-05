@@ -14,7 +14,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ inputs.mode == 'cloudkit-compile' && 'flownotes-ipad-cloudkit-qa' || 'flownotes-ipad-build' }}
+  group: ${{ inputs.mode == 'cloudkit-compile' && 'flownotes-ipad-cloudkit-qa' || format('flownotes-ipad-build-{0}', github.sha) }}
   cancel-in-progress: true
 jobs:
   build:
