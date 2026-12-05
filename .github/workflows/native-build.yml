@@ -1,0 +1,107 @@
+name: FlowNotes iPad IPA
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Build and validation mode
+        required: true
+        type: choice
+        default: full
+        options:
+          - ipa-only
+          - full
+permissions:
+  contents: read
+concurrency:
+  group: flownotes-ipad-build
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: ${{ inputs.mode == 'full' && 90 || 25 }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      FLOWNOTES_BUILD_MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify and unpack reviewed source
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, io, os, zipfile
+          from pathlib import Path
+          carrier = Path('FlowNotes-source.b64')
+          package = Path('FlowNotes-source.zip')
+          expected = Path('FlowNotes-source.zip.sha256').read_text().split()[0]
+          data = package.read_bytes() if package.is_file() else None
+          if data is None or hashlib.sha256(data).hexdigest() != expected:
+              encoded = b''.join(carrier.read_bytes().splitlines())
+              assert len(encoded) <= 2_000_000, 'Source carrier size limit'
+              data = base64.b64decode(encoded, validate=True)
+          assert hashlib.sha256(data).hexdigest() == expected, 'Source checksum mismatch'
+          with zipfile.ZipFile(io.BytesIO(data)) as archive:
+              assert archive.testzip() is None
+              for item in archive.infolist():
+                  path = Path(item.filename)
+                  assert not path.is_absolute() and '..' not in path.parts
+                  assert path.parts[0] in {'App', 'Tests', 'scripts', 'ci', 'project.yml', 'source-manifest.json'}
+                  assert (item.external_attr >> 16) & 0o170000 != 0o120000
+              archive.extractall('native')
+          PY
+      - name: Build unsigned device IPA
+        id: device_build
+        run: |
+          script=native/ci/build-sideload.sh
+          case "$FLOWNOTES_BUILD_MODE" in
+            ipa-only|full) ;;
+            *) echo '::error::Choose ipa-only or full.'; exit 2 ;;
+          esac
+          if grep -Fxq '# FlowNotes split build interface v1' "$script"; then
+            printf '%s\n' 'split=true' >> "$GITHUB_OUTPUT"
+            build_args=(--ipa-only)
+          elif [[ "$FLOWNOTES_BUILD_MODE" == full ]]; then
+            build_args=()
+          else
+            echo '::error::Choose a prepared FlowNotes branch with split-build support for ipa-only.'
+            exit 1
+          fi
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          bash "$script" "${build_args[@]}"
+      - name: Upload compile-only IPA before XCTest
+        uses: actions/upload-artifact@v4
+        if: steps.device_build.outputs.split == 'true'
+        with:
+          name: FlowNotes-iPad-compile-only
+          path: |
+            native/build/FlowNotes-UNSIGNED.ipa
+            native/build/FlowNotes-UNSIGNED.ipa.json
+            native/build/NativeTests.log
+          if-no-files-found: error
+          retention-days: 1
+      - name: Run full unit and UI regression tests
+        if: inputs.mode == 'full' && steps.device_build.outputs.split == 'true'
+        run: bash native/ci/build-sideload.sh --tests-only
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.mode == 'full'
+        with:
+          name: FlowNotes-iPad-unsigned
+          path: |
+            native/build/FlowNotes-UNSIGNED.ipa
+            native/build/FlowNotes-UNSIGNED.ipa.json
+            native/build/RegressionTests.json
+            native/build/NativeTests.log
+            native/build/UnitTests.log
+            native/build/UITests.log
+            native/build/XCTestSummary.json
+            native/build/UnitXCTestSummary.json
+            native/build/UIXCTestSummary.json
+            native/build/UnitEvidenceGate.json
+            native/build/UnitSummary-export.log
+            native/build/UISummary-export.log
+            native/build/SimulatorUIRestart.log
+            native/build/UIExecutionSkipped.json
+            native/build/UIAttachments-export.log
+            native/build/UIAttachments/**
+          if-no-files-found: warn
+          retention-days: 1
