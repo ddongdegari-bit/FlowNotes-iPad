@@ -1,5 +1,7 @@
 name: FlowNotes iPad IPA
 on:
+  push:
+    branches: [codex/n203-regression]
   workflow_dispatch:
     inputs:
       mode:
@@ -19,10 +21,10 @@ concurrency:
 jobs:
   build:
     runs-on: xcode-27
-    timeout-minutes: ${{ inputs.mode == 'full' && 90 || 25 }}
+    timeout-minutes: ${{ (inputs.mode == 'full' || github.event_name == 'push') && 90 || 25 }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-      FLOWNOTES_BUILD_MODE: ${{ inputs.mode }}
+      FLOWNOTES_BUILD_MODE: ${{ inputs.mode || 'full' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -93,10 +95,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Run full unit and UI regression tests
-        if: inputs.mode == 'full' && steps.device_build.outputs.split == 'true'
+        if: (inputs.mode == 'full' || github.event_name == 'push') && steps.device_build.outputs.split == 'true'
         run: bash native/ci/build-sideload.sh --tests-only
       - uses: actions/upload-artifact@v4
-        if: always() && inputs.mode == 'full'
+        if: always() && (inputs.mode == 'full' || github.event_name == 'push')
         with:
           name: FlowNotes-iPad-unsigned
           path: |
