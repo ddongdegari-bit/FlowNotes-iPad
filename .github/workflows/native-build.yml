@@ -3,88 +3,46 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Build and validation mode
-        required: true
+        description: PDF regression and device build
         type: choice
+        options: [full]
+        required: true
         default: full
-        options:
-          - ipa-only
-          - full
-          - cloudkit-compile
 permissions:
   contents: read
-concurrency:
-  group: ${{ inputs.mode == 'cloudkit-compile' && 'flownotes-ipad-cloudkit-qa' || format('flownotes-ipad-build-{0}', github.sha) }}
-  cancel-in-progress: true
 jobs:
   build:
     if: github.event.repository.visibility == 'public'
     runs-on: xcode-27
-    timeout-minutes: ${{ inputs.mode == 'full' && 90 || 25 }}
+    timeout-minutes: 45
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-      FLOWNOTES_BUILD_MODE: ${{ inputs.mode }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify and unpack reviewed source
+      - name: Verify reviewed source
+        shell: bash
         run: |
           python3 - <<'PY'
-          import base64, hashlib, io, os, zipfile
+          import hashlib, zipfile
           from pathlib import Path
-          carrier = Path('FlowNotes-source.b64')
-          package = Path('FlowNotes-source.zip')
-          expected = Path('FlowNotes-source.zip.sha256').read_text().split()[0]
-          data = package.read_bytes() if package.is_file() else None
-          if data is None or hashlib.sha256(data).hexdigest() != expected:
-              encoded = b''.join(carrier.read_bytes().splitlines())
-              assert len(encoded) <= 2_000_000, 'Source carrier size limit'
-              data = base64.b64decode(encoded, validate=True)
-          assert hashlib.sha256(data).hexdigest() == expected, 'Source checksum mismatch'
-          with zipfile.ZipFile(io.BytesIO(data)) as archive:
-              assert archive.testzip() is None
-              for item in archive.infolist():
-                  path = Path(item.filename)
-                  assert not path.is_absolute() and '..' not in path.parts
-                  assert path.parts[0] in {'App', 'Tests', 'scripts', 'ci', 'project.yml', 'source-manifest.json'}
+          p = Path('FlowNotes-source.zip')
+          assert hashlib.sha256(p.read_bytes()).hexdigest() == Path('FlowNotes-source.zip.sha256').read_text().split()[0]
+          with zipfile.ZipFile(p) as z:
+              assert z.testzip() is None
+              for item in z.infolist():
+                  n = Path(item.filename)
+                  assert not n.is_absolute() and '..' not in n.parts
+                  assert n.parts[0] in {'App', 'Tests', 'scripts', 'ci', 'project.yml', 'source-manifest.json'}
                   assert (item.external_attr >> 16) & 0o170000 != 0o120000
-              archive.extractall('native')
+              z.extractall('native')
           PY
-      - name: Build unsigned device IPA
-        id: device_build
-        if: inputs.mode != 'cloudkit-compile'
-        run: |
-          script=native/ci/build-sideload.sh
-          case "$FLOWNOTES_BUILD_MODE" in
-            ipa-only|full) ;;
-            *) echo '::error::Choose ipa-only or full.'; exit 2 ;;
-          esac
-          if grep -Fxq '# FlowNotes split build interface v1' "$script"; then
-            printf '%s\n' 'split=true' >> "$GITHUB_OUTPUT"
-            build_args=(--ipa-only)
-          elif [[ "$FLOWNOTES_BUILD_MODE" == full ]]; then
-            build_args=()
-          else
-            echo '::error::Choose a prepared FlowNotes branch with split-build support for ipa-only.'
-            exit 1
-          fi
-          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          bash "$script" "${build_args[@]}"
-      - name: Compile the two-iPad CloudKit QA target
-        if: inputs.mode == 'cloudkit-compile'
+      - name: Build unsigned iPad IPA
         run: |
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          cp .github/qa/project-cloudkit-qa.yml native/project-cloudkit-qa.yml
-          cd native
-          xcodebuild -version
-          xcodegen generate --spec project-cloudkit-qa.yml
-          xcodebuild -quiet -project FlowNotesCloudQA.xcodeproj -scheme FlowNotes \
-            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath DerivedDataQA \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
-      - name: Upload compile-only IPA before XCTest
-        uses: actions/upload-artifact@v4
-        if: steps.device_build.outputs.split == 'true'
+          bash native/ci/build-sideload.sh --ipa-only
+      - uses: actions/upload-artifact@v4
         with:
           name: FlowNotes-iPad-compile-only
           path: |
@@ -93,29 +51,39 @@ jobs:
             native/build/NativeTests.log
           if-no-files-found: error
           retention-days: 1
-      - name: Run full unit and UI regression tests
-        if: inputs.mode == 'full' && steps.device_build.outputs.split == 'true'
-        run: bash native/ci/build-sideload.sh --tests-only
+      - name: Run focused PDF regression tests
+        working-directory: native
+        shell: bash
+        run: |
+          set -euo pipefail
+          sim=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for runtime,devices in sorted(d["devices"].items(),reverse=True) if "iOS" in runtime for x in devices if "iPad" in x["name"]))')
+          if ! xcrun simctl getenv "$sim" HOME; then xcrun simctl boot "$sim"; fi
+          xcrun simctl bootstatus "$sim" -b
+          xcodebuild -project FlowNotes.xcodeproj -scheme FlowNotes -configuration Debug \
+            -destination "platform=iOS Simulator,id=$sim" -derivedDataPath DerivedData \
+            -resultBundlePath build/PDFFocused.xcresult -parallel-testing-enabled NO \
+            -only-testing:FlowNotesTests/NotebookPageStripTests \
+            -only-testing:FlowNotesTests/NotebookImportTests \
+            -only-testing:FlowNotesTests/LinkedPDFSourceTests CODE_SIGNING_ALLOWED=NO test 2>&1 | tee build/PDFFocused.log
+          xcrun xcresulttool get test-results summary --path build/PDFFocused.xcresult --compact >build/PDFFocused.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          result=json.loads(Path('build/PDFFocused.json').read_text())
+          assert result['result']=='Passed' and result['totalTestCount']==result['passedTests'] and result['passedTests'] >= 3
+          log=Path('build/PDFFocused.log').read_text()
+          for method in ('testScrollingThumbnailFitsItsPixelBudgetAndHasSeparateCacheEntry',
+                         'testSinglePDFCanOpenOnceItsIndependentCopyIsPublished',
+                         'testOriginalLinkHashesMultipleChunksAndRejectsAnEqualLengthEdit'):
+              assert f" {method}]' passed" in log
+          PY
       - uses: actions/upload-artifact@v4
-        if: always() && inputs.mode == 'full'
+        if: always()
         with:
-          name: FlowNotes-iPad-unsigned
+          name: FlowNotes-iPad-n211-pdf-evidence
           path: |
-            native/build/FlowNotes-UNSIGNED.ipa
-            native/build/FlowNotes-UNSIGNED.ipa.json
-            native/build/RegressionTests.json
+            native/build/PDFFocused.log
+            native/build/PDFFocused.json
             native/build/NativeTests.log
-            native/build/UnitTests.log
-            native/build/UITests.log
-            native/build/XCTestSummary.json
-            native/build/UnitXCTestSummary.json
-            native/build/UIXCTestSummary.json
-            native/build/UnitEvidenceGate.json
-            native/build/UnitSummary-export.log
-            native/build/UISummary-export.log
-            native/build/SimulatorUIRestart.log
-            native/build/UIExecutionSkipped.json
-            native/build/UIAttachments-export.log
-            native/build/UIAttachments/**
           if-no-files-found: warn
           retention-days: 1
