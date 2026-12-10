@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: PDF regression and device build
+        description: Full unit and UI regression and device build
         type: choice
         options: [full]
         required: true
@@ -14,7 +14,7 @@ jobs:
   build:
     if: github.event.repository.visibility == 'public'
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 95
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
@@ -51,39 +51,62 @@ jobs:
             native/build/NativeTests.log
           if-no-files-found: error
           retention-days: 1
-      - name: Run focused PDF regression tests
-        working-directory: native
+      - name: Run full unit and UI regression tests
+        run: bash native/ci/build-sideload.sh --tests-only
+      - name: Upload full regression evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: FlowNotes-iPad-unsigned
+          path: |
+            native/build/FlowNotes-UNSIGNED.ipa
+            native/build/FlowNotes-UNSIGNED.ipa.json
+            native/build/RegressionTests.json
+            native/build/NativeTests.log
+            native/build/UnitTests.log
+            native/build/UITests.log
+            native/build/XCTestSummary.json
+            native/build/UnitXCTestSummary.json
+            native/build/UIXCTestSummary.json
+            native/build/UnitEvidenceGate.json
+            native/build/UnitSummary-export.log
+            native/build/UISummary-export.log
+            native/build/SimulatorUIRestart.log
+            native/build/UIExecutionSkipped.json
+            native/build/UIAttachments-export.log
+            native/build/UIAttachments/**
+          if-no-files-found: warn
+          retention-days: 1
+      - name: Export reviewable synthetic PDF fixture
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
-          sim=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for runtime,devices in sorted(d["devices"].items(),reverse=True) if "iOS" in runtime for x in devices if "iPad" in x["name"]))')
-          if ! xcrun simctl getenv "$sim" HOME; then xcrun simctl boot "$sim"; fi
-          xcrun simctl bootstatus "$sim" -b
-          xcodebuild -project FlowNotes.xcodeproj -scheme FlowNotes -configuration Debug \
-            -destination "platform=iOS Simulator,id=$sim" -derivedDataPath DerivedData \
-            -resultBundlePath build/PDFFocused.xcresult -parallel-testing-enabled NO \
-            -only-testing:FlowNotesTests/NotebookPageStripTests \
-            -only-testing:FlowNotesTests/NotebookImportTests \
-            -only-testing:FlowNotesTests/LinkedPDFSourceTests CODE_SIGNING_ALLOWED=NO test 2>&1 | tee build/PDFFocused.log
-          xcrun xcresulttool get test-results summary --path build/PDFFocused.xcresult --compact >build/PDFFocused.json
+          result=native/build/UnitTests.xcresult
+          if [[ ! -d "$result" ]]; then exit 0; fi
+          xcrun xcresulttool export attachments --path "$result" --output-path "$RUNNER_TEMP/n214-unit-attachments"
           python3 - <<'PY'
-          import json
+          import json, os, shutil, zipfile
           from pathlib import Path
-          result=json.loads(Path('build/PDFFocused.json').read_text())
-          assert result['result']=='Passed' and result['totalTestCount']==result['passedTests'] and result['passedTests'] >= 3
-          log=Path('build/PDFFocused.log').read_text()
-          for method in ('testScrollingThumbnailFitsItsPixelBudgetAndHasSeparateCacheEntry', 'testScrollingRasterUsesTheRequestedPageRotationAndPixelBudget',
-                         'testSinglePDFCanOpenOnceItsIndependentCopyIsPublished',
-                         'testOriginalLinkHashesMultipleChunksAndRejectsAnEqualLengthEdit'):
-              assert f" {method}]' passed" in log
+          proof = Path(os.environ['RUNNER_TEMP']) / 'n214-unit-attachments'
+          manifest = json.loads((proof / 'manifest.json').read_text())
+          test = 'testDensePDFInkOnManyPagesSurvivesPreviewAndReopening'
+          hits = [v for entry in manifest if test in entry.get('testIdentifier', '')
+                  for v in entry.get('attachments', [])
+                  if v.get('suggestedHumanReadableName', '').startswith('N214-Dense-PDF-QA')]
+          if not hits:
+              raise SystemExit('Expected synthetic dense PDF attachment unavailable')
+          assert len(hits) == 1
+          file = (proof / hits[0]['exportedFileName']).resolve()
+          assert file.parent == proof.resolve()
+          with zipfile.ZipFile(file) as archive:
+              assert archive.testzip() is None
+          shutil.copyfile(file, 'native/build/N214-Dense-PDF-QA.flownotesbackup.zip')
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: FlowNotes-iPad-n213-pdf-evidence
-          path: |
-            native/build/PDFFocused.log
-            native/build/PDFFocused.json
-            native/build/NativeTests.log
+          name: FlowNotes-iPad-n214-dense-fixture
+          path: native/build/N214-Dense-PDF-QA.flownotesbackup.zip
           if-no-files-found: warn
           retention-days: 1
