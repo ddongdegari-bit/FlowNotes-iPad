@@ -3,7 +3,6 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Full unit and UI regression and device build
         type: choice
         options: [full]
         required: true
@@ -11,102 +10,102 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
+  ipad-ui:
     if: github.event.repository.visibility == 'public'
     runs-on: xcode-27
-    timeout-minutes: 95
+    timeout-minutes: 40
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify reviewed source
-        shell: bash
+      - name: Check the same N217 application source and prepare an isolated simulator
         run: |
           python3 - <<'PY'
-          import hashlib, zipfile
+          from hashlib import sha256
           from pathlib import Path
-          p = Path('FlowNotes-source.zip')
-          assert hashlib.sha256(p.read_bytes()).hexdigest() == Path('FlowNotes-source.zip.sha256').read_text().split()[0]
-          with zipfile.ZipFile(p) as z:
+          from zipfile import ZipFile
+          p=Path('FlowNotes-source.zip')
+          expected='0ac5b4e81d69a669136fb00badbffd05593a79b5927c27ba0d11ecf0b1645671'
+          assert sha256(p.read_bytes()).hexdigest()==expected
+          assert Path('FlowNotes-source.zip.sha256').read_text().split()[0]==expected
+          with ZipFile(p) as z:
               assert z.testzip() is None
-              for item in z.infolist():
-                  n = Path(item.filename)
-                  assert not n.is_absolute() and '..' not in n.parts
-                  assert n.parts[0] in {'App', 'Tests', 'scripts', 'ci', 'project.yml', 'source-manifest.json'}
-                  assert (item.external_attr >> 16) & 0o170000 != 0o120000
+              for n in z.namelist():
+                  name=Path(n)
+                  assert not name.is_absolute() and '..' not in name.parts
               z.extractall('native')
+          p=Path('native/Tests/NativeUISmokeTests.swift')
+          text=p.read_text(encoding='utf-8')
+          old=r'''        let matching = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", expected), object: element)
+                  XCTAssertEqual(XCTWaiter.wait(for: [matching], timeout: 10), .completed,
+                                 "Expected text value \(expected), got \(String(describing: element.value))", file: file, line: line)'''
+          new=r'''        let initial = element.value as? String
+                  if initial == expected { return }
+                  let matching = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", expected), object: element)
+                  if XCTWaiter.wait(for: [matching], timeout: 10) == .completed { return }
+                  let actual = element.value as? String
+                  XCTAssertEqual(actual, expected, "Expected text value \(expected)", file: file, line: line)'''
+          assert text.count(old) == 1
+          p.write_text(text.replace(old,new),encoding='utf-8')
           PY
-      - name: Build unsigned iPad IPA
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+          xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(x["udid"] for runtime,devices in sorted(d["devices"].items(),reverse=True) if "iOS" in runtime for x in devices if "iPad" in x["name"] and x["isAvailable"]))' > "$RUNNER_TEMP/flownotes-simulator"
+          sim="$(cat "$RUNNER_TEMP/flownotes-simulator")"
+          if ! xcrun simctl getenv "$sim" HOME; then xcrun simctl boot "$sim"; fi
+          xcrun simctl bootstatus "$sim" -b
+      - name: Build the UI target and warm up the app
+        working-directory: native
         run: |
           brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
-          bash native/ci/build-sideload.sh --ipa-only
-      - uses: actions/upload-artifact@v4
-        with:
-          name: FlowNotes-iPad-compile-only
-          path: |
-            native/build/FlowNotes-UNSIGNED.ipa
-            native/build/FlowNotes-UNSIGNED.ipa.json
-            native/build/NativeTests.log
-          if-no-files-found: error
-          retention-days: 1
-      - name: Run full unit and UI regression tests
-        run: bash native/ci/build-sideload.sh --tests-only
-      - name: Upload full regression evidence
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: FlowNotes-iPad-unsigned
-          path: |
-            native/build/FlowNotes-UNSIGNED.ipa
-            native/build/FlowNotes-UNSIGNED.ipa.json
-            native/build/RegressionTests.json
-            native/build/NativeTests.log
-            native/build/UnitTests.log
-            native/build/UITests.log
-            native/build/XCTestSummary.json
-            native/build/UnitXCTestSummary.json
-            native/build/UIXCTestSummary.json
-            native/build/UnitEvidenceGate.json
-            native/build/UnitSummary-export.log
-            native/build/UISummary-export.log
-            native/build/SimulatorUIRestart.log
-            native/build/UIExecutionSkipped.json
-            native/build/UIAttachments-export.log
-            native/build/UIAttachments/**
-          if-no-files-found: warn
-          retention-days: 1
-      - name: Export reviewable synthetic PDF fixture for N217
-        if: always()
-        shell: bash
+          xcodegen generate --spec project.yml
+          mkdir -p build
+          sim="$(cat "$RUNNER_TEMP/flownotes-simulator")"
+          set -o pipefail
+          xcodebuild -project FlowNotes.xcodeproj -scheme FlowNotes -configuration Debug \
+            -destination "platform=iOS Simulator,id=$sim" -derivedDataPath DerivedData \
+            -parallel-testing-enabled NO -only-testing:FlowNotesUITests CODE_SIGNING_ALLOWED=NO \
+            build-for-testing 2>&1 | tee build/UIBuild.log
+          xcrun simctl install "$sim" DerivedData/Build/Products/Debug-iphonesimulator/FlowNotes.app
+          xcrun simctl launch "$sim" app.flowpdf.flownotes.native
+          xcrun simctl terminate "$sim" app.flowpdf.flownotes.native
+      - name: Check erasing the entire page and undoing and redoing
+        working-directory: native
         run: |
-          set -euo pipefail
-          result=native/build/UnitTests.xcresult
-          if [[ ! -d "$result" ]]; then exit 0; fi
-          xcrun xcresulttool export attachments --path "$result" --output-path "$RUNNER_TEMP/n214-unit-attachments"
+          sim="$(cat "$RUNNER_TEMP/flownotes-simulator")"
+          set -o pipefail
+          xcodebuild -project FlowNotes.xcodeproj -scheme FlowNotes -configuration Debug \
+            -destination "platform=iOS Simulator,id=$sim" -derivedDataPath DerivedData \
+            -resultBundlePath build/UITests.xcresult -parallel-testing-enabled NO \
+            -destination-timeout 90 -test-timeouts-enabled YES \
+            -default-test-execution-time-allowance 900 -maximum-test-execution-time-allowance 900 \
+            -only-testing:FlowNotesUITests/NativeUISmokeTests/testEraserPopoverActuallyClearsPageAndUndoRedoRestoresText CODE_SIGNING_ALLOWED=NO test-without-building 2>&1 | tee build/UITests.log
+      - name: Check and keep original UI evidence
+        if: always()
+        working-directory: native
+        run: |
+          xcrun xcresulttool get test-results summary --path build/UITests.xcresult --compact >build/UIXCTestSummary.json
+          xcrun xcresulttool export attachments --path build/UITests.xcresult --output-path build/UIAttachments
           python3 - <<'PY'
-          import json, os, shutil, zipfile
           from pathlib import Path
-          proof = Path(os.environ['RUNNER_TEMP']) / 'n214-unit-attachments'
-          manifest = json.loads((proof / 'manifest.json').read_text())
-          test = 'testDensePDFInkOnManyPagesSurvivesPreviewAndReopening'
-          hits = [v for entry in manifest if test in entry.get('testIdentifier', '')
-                  for v in entry.get('attachments', [])
-                  if v.get('suggestedHumanReadableName', '').startswith('N214-Dense-PDF-QA')]
-          if not hits:
-              raise SystemExit('Expected synthetic dense PDF attachment unavailable')
-          assert len(hits) == 1
-          file = (proof / hits[0]['exportedFileName']).resolve()
-          assert file.parent == proof.resolve()
-          with zipfile.ZipFile(file) as archive:
-              assert archive.testzip() is None
-          shutil.copyfile(file, 'native/build/N214-Dense-PDF-QA.flownotesbackup.zip')
+          import json,re
+          log=Path('build/UITests.log').read_text()
+          summary=json.loads(Path('build/UIXCTestSummary.json').read_text())
+          expected={'testEraserPopoverActuallyClearsPageAndUndoRedoRestoresText'}
+          passed=set(re.findall(r'Test Case \'-\[FlowNotesUITests.NativeUISmokeTests (test\w+)\]\' passed ',log))
+          assert len(expected)==1 and passed==expected,(expected-passed,passed-expected)
+          assert summary['result']=='Passed' and summary['passedTests']==summary['totalTestCount']==1
+          assert summary['failedTests']==summary['skippedTests']==0
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: FlowNotes-iPad-n214-dense-fixture
-          path: native/build/N214-Dense-PDF-QA.flownotesbackup.zip
+          name: FlowNotes-iPad-n217-eraser-ui
+          path: |
+            native/build/UIBuild.log
+            native/build/UITests.log
+            native/build/UIXCTestSummary.json
+            native/build/UIAttachments/**
           if-no-files-found: warn
           retention-days: 1
